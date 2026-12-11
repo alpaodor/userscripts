@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PBS Analyzer 5
 // @namespace    reserve-analyzer
-// @version      5.5.2
+// @version      5.6
 // @description  Used to analyse a NavBlue Blue PBS Run for Sun Country Airlines. On report pages it reads the Stats/Dynamic Stats/Unstacking report on screen; on the PBS run list it downloads all three for the selected run, and colors the run list (Run Highlighter). It persists KPI data and compares output to the CBA. Co-authored by Ryan Odorizzi, OpenAI, and ClaudeAI.
 // @match        https://scx.pbs.vmc.navblue.cloud/class/report.html
 // @match        https://scx-uat.pbs.vmc.navblue.cloud/class/report.html
@@ -93,7 +93,7 @@
 
     // ---------------- Version & Change Log ----------------
     // Keep SCRIPT_VERSION in sync with the @version metadata above.
-    const SCRIPT_VERSION = "5.5.2";
+    const SCRIPT_VERSION = "5.6";
 
     // Change log: the five most recent releases, newest first. When adding a release, drop the
     // oldest so five remain — across major versions too (it is not cleared on a major bump).
@@ -101,6 +101,14 @@
     const CHANGELOG = {
         major: 5,
         releases: [
+            {
+                version: "5.6",
+                notes: [
+                    "Paste the whole KPI sheet from Excel into the KPI box's grid box and every position is set up at once: one tab per base and seat (MSP-737-CA, MSP-737-FO, …), each with its daily reserve grid, ALV, Total Trips and NET or Gross Reserve Default, already locked. Pasting a single grid still works as before. If a position already has KPIs, you're asked before they're replaced.",
+                    "Total Trips comes from the sheet's Number of Trips, which applies to both seats of a base.",
+                    "Days where TTL isn't LCR + AM + PM + RE are kept as written but flagged: the paste warns you, and that position's tab shows those days in red in the grid box.",
+                ],
+            },
             {
                 version: "5.5.2",
                 notes: [
@@ -125,17 +133,6 @@
                 notes: [
                     "On the run setup screen, each day's Min box now shows that day's reserve Diff on its right, for the run open in the analyzer, as a reference while you type new Mins: the Diff in green, grey or red as in the Reserve Grid, then the coverage and Required it came from (NET 9 / Req 12, for example). It follows the panel's Compare Gross toggle.",
                     "A caption beside the Min heading names the run and says NET or GROSS. It turns amber when that run's category isn't the Group selected on the screen.",
-                ],
-            },
-            {
-                version: "5.3.3",
-                notes: [
-                    "Run Highlighter: a run whose Statistics show convergence as not used is now green when its ALV is within tolerance, as intended. Runs whose stats were saved by the old standalone highlighter before it knew about Not Used stay yellow until you click them once.",
-                    "The General section now lists Min Window Bidders Honored and Max Window Bidders Honored, under RLL Lines. The counts come from Dynamic Stats; when Stats has run too, each shows how many were allowed (for example 3 of 5 allowed).",
-                    "In the Unstacking & SLG section, SLG Pairing # is renamed SLG's above 10%.",
-                    "Unstack Pairing % now reads 0.00% when the Unstacking report prints (None), instead of falling back to the yellow Dynamic Stats estimate.",
-                    "When unstacking is turned off for a run, the Unstacking report has no SLG figures, so both SLG rows (and Validate's 10% SLG check) now use Dynamic Stats instead of staying yellow. 0 lines with SLG is green; SLG Pairing % is checked against its limit; a count above 0 stays yellow, since Dynamic can't tell how many lines are above 10%.",
-                    "Run Highlighter: the OT % and reserve days are back on every run row, at the right of the run name, on a white tag so a long name can't push them out of sight. The selected run's figures still show at the left end of the toolbar too.",
                 ],
             },
         ],
@@ -1257,6 +1254,126 @@ function parseKPIGrid(text) {
         return h * 60 + m;
     }
 
+    // ---------------- KPI sheet (every position in one paste) ----------------
+    // The KPI workbook's sheet, copied from Excel (tab-separated cells). Two parts:
+    //   - a summary table: "CAPTAIN  MSP CVG AFW … FIRST OFFICER  MSP CVG AFW", then label rows
+    //     (Average Line Value, Number of Trips, …) with one value per base under each heading;
+    //   - per base, a "GROSS RESERVES | MSP" (or NET) heading over each seat's grid, Captains on
+    //     the left and First Officers on the right, rows "date LCR AM PM RE TTL".
+    // Blocks are found by the column their heading cell sits in, so Excel's blank spacer columns
+    // don't matter. The sheet names only the base; the fleet is KPI_SHEET_FLEET until the sheet
+    // carries other types. NET/GROSS sets the position's Reserve Default. A row whose TTL isn't
+    // LCR + AM + PM + RE is kept as written but listed in totalMismatches, to be flagged.
+    const KPI_SHEET_FLEET = "737";
+    const KPI_SHEET_HEADING = /^(GROSS|NET)\s+RESERVES$/i;
+    const KPI_SHEET_SEATS = [
+        { seat: "CA", heading: /^CAPTAINS?$/i },
+        { seat: "FO", heading: /^FIRST\s+OFFICERS?$/i },
+    ];
+
+    function isKPISheet(text) {
+        return /(GROSS|NET)\s+RESERVES/i.test(text || "");
+    }
+
+    function parseKPISheet(text) {
+        const rows = String(text || "").replace(/\r/g, "").split("\n")
+            .map(line => line.split("\t").map(c => c.trim()));
+        const out = { positions: [], errors: [] };
+        const cell = (r, c) => (rows[r] && rows[r][c]) || "";
+        const num = (s) => /^-?\d+(\.\d+)?$/.test(s) ? Number(s) : null;
+        const isHeadingRow = (r) => rows[r].some(c => KPI_SHEET_HEADING.test(c));
+
+        // Summary table: each seat heading's column, and the bases listed to its right
+        const summary = []; // { seat, col, row, bases: [{ base, col }] }
+        rows.forEach((row, r) => row.forEach((c, col) => {
+            const s = KPI_SHEET_SEATS.find(x => x.heading.test(c));
+            if (!s || summary.some(x => x.seat === s.seat)) return;
+            const bases = [];
+            for (let k = col + 1; k < row.length && /^[A-Z]{3}$/.test(row[k]); k++) bases.push({ base: row[k], col: k });
+            summary.push({ seat: s.seat, col, row: r, bases });
+        }));
+        const summaryValue = (seat, base, label) => {
+            const s = summary.find(x => x.seat === seat);
+            const b = s?.bases.find(x => x.base === base);
+            if (!b) return null;
+            for (let r = s.row + 1; r < rows.length && !isHeadingRow(r); r++) {
+                if (label.test(cell(r, s.col))) return cell(r, b.col) || null;
+            }
+            return null;
+        };
+
+        // Grid blocks
+        const headings = []; // { r, col, mode, base }
+        rows.forEach((row, r) => row.forEach((c, col) => {
+            const m = c.match(KPI_SHEET_HEADING);
+            if (m) headings.push({ r, col, mode: m[1].toUpperCase() === "NET" ? "net" : "actual", base: (row[col + 1] || "").toUpperCase() });
+        }));
+        if (!headings.length) { out.errors.push("No GROSS RESERVES / NET RESERVES headings found."); return out; }
+
+        // Seat from the summary heading nearest at or left of the block's column; without a
+        // summary, by order across the heading row (left = CA, right = FO).
+        const seatFor = (h) => {
+            const left = summary.filter(s => s.col <= h.col).sort((a, b) => b.col - a.col)[0];
+            if (left) return left.seat;
+            const rowMates = headings.filter(x => x.r === h.r).sort((a, b) => a.col - b.col);
+            return KPI_SHEET_SEATS[rowMates.indexOf(h)]?.seat ?? null;
+        };
+
+        const dateRe = /^(\d{1,2})[\/-](\d{1,2})[\/-](\d{2}|\d{4})$/;
+        for (const h of headings) {
+            const seat = seatFor(h);
+            if (!/^[A-Z]{3}$/.test(h.base) || !seat) {
+                out.errors.push(`Row ${h.r + 1}: couldn't tell the base or seat of the block under "${cell(h.r, h.col)}".`);
+                continue;
+            }
+            const category = `${h.base}-${KPI_SHEET_FLEET}-${seat}`;
+            if (out.positions.some(p => p.category === category)) {
+                out.errors.push(`${category} appears twice on the sheet; only the first was used.`);
+                continue;
+            }
+            const lines = [];
+            const totalMismatches = []; // { date, ttl, sum }
+            const end = headings.filter(x => x.r > h.r).reduce((m, x) => Math.min(m, x.r), rows.length);
+            for (let r = h.r + 1; r < end; r++) {
+                const first = cell(r, h.col);
+                const n = [1, 2, 3, 4, 5].map(k => num(cell(r, h.col + k)));
+                if (n.some(v => v == null)) continue; // the LCR/AM/… header, run labels, blank rows
+                const [lc, am, pm, re, ttl] = n;
+                const sum = lc + am + pm + re;
+                const dm = first.match(dateRe);
+                if (dm) {
+                    const md = `${Number(dm[1])}/${Number(dm[2])}`;
+                    lines.push(`${md}/${dm[3].length === 2 ? "20" + dm[3] : dm[3]} ${lc} ${am} ${pm} ${re} ${ttl}`);
+                    if (sum !== ttl) totalMismatches.push({ date: md, ttl, sum });
+                } else if (first === "" || /^reserve\s+lines$/i.test(first)) {
+                    if (sum !== ttl) totalMismatches.push({ date: "Reserve Lines", ttl, sum });
+                }
+            }
+
+            const gridText = lines.join("\n");
+            const parsed = parseKPIGrid(gridText);
+            const alvText = summaryValue(seat, h.base, /^Average\s+Line\s+Value$/i);
+            // Trips are counted per base, and the sheet prints the row on one side only (the
+            // FO side), so a seat without it takes the other seat's figure for the same base.
+            const tripsLabel = /^Number\s+of\s+Trips$/i;
+            const tripsText = summaryValue(seat, h.base, tripsLabel)
+                ?? KPI_SHEET_SEATS.map(s => summaryValue(s.seat, h.base, tripsLabel)).find(v => v != null) ?? null;
+            out.positions.push({
+                category, base: h.base, seat,
+                mode: h.mode,
+                gridText,
+                grid: parsed.grid,
+                meta: { bidMonth: parsed.meta.bidMonth, bidYear: parsed.meta.bidYear, expectedDays: parsed.meta.expectedDays },
+                alvText,
+                alvTarget: parseKPIALV(alvText),
+                totalTrips: num(tripsText || ""),
+                totalMismatches,
+                errors: lines.length ? parsed.errors : ["no date rows under its heading"],
+            });
+        }
+        return out;
+    }
+
     // ALV tolerance: ±60 min normally, ±120 min for small positions
     // (75 or fewer regular lines).
     function alvToleranceFor(stats) {
@@ -1473,7 +1590,7 @@ function parseKPIGrid(text) {
         const toast = document.createElement("div");
         toast.textContent = msg;
         Object.assign(toast.style, {
-            background: type === "error" ? "#b91c1c" : type === "success" ? "#065f46" : "#1e3a8a",
+            background: type === "error" ? "#b91c1c" : type === "success" ? "#065f46" : type === "warning" ? "#92400e" : "#1e3a8a",
             color: "white",
             padding: "10px 20px",
             borderRadius: "6px",
@@ -1488,7 +1605,7 @@ function parseKPIGrid(text) {
         setTimeout(() => {
             toast.style.opacity = "0";
             setTimeout(() => toast.remove(), 300);
-        }, 3500);
+        }, type === "warning" ? 8000 : 3500); // warnings carry lists worth reading
     }
 
     // ---------------- UI (Top Bar) ----------------
@@ -1573,7 +1690,8 @@ function parseKPIGrid(text) {
 
     kpiBox.innerHTML = `
   <div id="kpi-tab-bar"></div>
-  <div id="kpi-lock-note">🔒 KPIs are locked once a report has run. Open a new tab (+) to enter different values.</div>
+  <div id="kpi-lock-note">🔒 KPIs are locked once a report has run or the KPI sheet was pasted. Paste the sheet again to replace them, or open a new tab (+) to enter different values.</div>
+  <div id="kpi-import-note" style="display:none"></div>
   <div id="kpi-fields" style="display:flex; gap:20px; padding:12px; align-items:flex-start;">
     <div style="display:flex; flex-direction:column; gap:6px; width:280px;">
       <label style="font-size:13px; font-weight:600;">ALV (HH:MM):</label>
@@ -1595,7 +1713,10 @@ function parseKPIGrid(text) {
     </div>
     <div style="display:flex; flex-direction:column; flex:1;">
       <label style="font-size:13px; font-weight:600;">Paste KPI Grid from Excel:</label>
-      <textarea id="kpi-grid" class="kpi-input" rows="8" placeholder="1/1/2026 5 12 7 2 for example"></textarea>
+      <div id="kpi-grid-wrap">
+        <textarea id="kpi-grid" class="kpi-input" rows="8" placeholder="1/1/2026 5 12 7 2 for example — or paste the whole KPI sheet (every position) to fill all the tabs at once"></textarea>
+        <div id="kpi-grid-marks" aria-hidden="true"></div>
+      </div>
     </div>
   </div>
 `;
@@ -1754,7 +1875,7 @@ function parseKPIGrid(text) {
         if (!bar) return;
         const cats = Object.keys(loadAllKPIs()).sort();
         if (!cats.length) {
-            bar.innerHTML = '<span class="kpi-no-tabs">Fill in the KPIs and Analyze to create a category tab</span>';
+            bar.innerHTML = '<span class="kpi-no-tabs">Paste the whole KPI sheet into the grid box, or fill in the KPIs and Analyze, to create category tabs</span>';
             return;
         }
         const tab = (cat, label) => {
@@ -1826,6 +1947,7 @@ function parseKPIGrid(text) {
             });
         }
         applyKPILockState();
+        renderKPIImportNote();
 
         // A count was checked against the previous tab's Total Trips — don't leave it standing
     }
@@ -1967,6 +2089,146 @@ function parseKPIGrid(text) {
         }
         showToast(`Closed ${category} — its KPIs were deleted.`, "info");
     }
+
+    // The whole KPI sheet pasted into the grid box (any tab, locked ones too): one saved, locked
+    // category per position (parseKPISheet). Replacing categories that already have KPIs asks
+    // first. A position whose grid doesn't parse is skipped; one with no ALV on the sheet is saved
+    // unlocked, to be finished by hand. TTL mismatches are saved with the KPI and flagged in the box.
+    function importKPISheet(text) {
+        const sheet = parseKPISheet(text);
+        const good = sheet.positions.filter(p => !p.errors.length);
+        const bad = sheet.positions.filter(p => p.errors.length);
+        bad.forEach(p => console.warn(`KPI sheet: ${p.category}`, p.errors));
+        if (sheet.errors.length) console.warn("KPI sheet:", sheet.errors);
+        if (!good.length) {
+            showToast(`Couldn't read any position from the pasted sheet.\n${[...sheet.errors, ...bad.map(p => `${p.category}: ${p.errors[0]}`)][0] || ""}`, "error");
+            return;
+        }
+
+        const existing = good.filter(p => loadKPI(p.category)).map(p => p.category);
+        if (existing.length && !confirm(`Replace the saved KPIs for ${existing.join(", ")} with the pasted sheet?`)) return;
+
+        const importedAt = new Date().toISOString();
+        for (const p of good) {
+            const kpi = {
+                grid: p.grid,
+                gridText: p.gridText,
+                meta: p.meta,
+                defaultCompareMode: p.mode,
+                importedAt,
+            };
+            if (p.alvTarget != null) kpi.alvTarget = p.alvTarget;
+            if (p.totalTrips != null) kpi.totalTrips = p.totalTrips;
+            if (p.totalMismatches.length) kpi.totalMismatches = p.totalMismatches;
+            saveKPI(p.category, kpi);
+        }
+
+        // The draft goes if it holds nothing; land on the panel's run's category if it was
+        // imported, else stay on an imported tab, else the first one imported.
+        const cats = good.map(p => p.category);
+        if (activeKPICategory == null && !kpiFieldsHaveData()) closeKPIDraft();
+        const target = cats.includes(workingReport?.category) ? workingReport.category
+            : cats.includes(activeKPICategory) ? activeKPICategory : cats[0];
+        switchKPITab(target);
+
+        if (workingReport && cats.includes(workingReport.category)) {
+            currentKPI = loadKPI(workingReport.category);
+            reserveCompareMode = defaultCompareModeFor(currentKPI);
+            renderPanel(workingReport, currentKPI);
+        }
+
+        const lines = [`Imported KPIs for ${cats.length} position${cats.length === 1 ? "" : "s"}: ${cats.join(", ")}`];
+        const noAlv = good.filter(p => p.alvTarget == null).map(p => p.category);
+        if (noAlv.length) lines.push(`No ALV on the sheet for ${noAlv.join(", ")} — type it in its tab.`);
+        const flagged = good.filter(p => p.totalMismatches.length).map(p => p.category);
+        if (flagged.length) lines.push("⚠ TTL mismatches – see KPI box.");
+        if (bad.length) lines.push(`Skipped ${bad.map(p => `${p.category} (${p.errors[0]})`).join(", ")}`);
+        showToast(lines.join("\n"), flagged.length || bad.length || noAlv.length ? "warning" : "success");
+    }
+
+    // A paste that looks like the whole sheet is imported instead of landing in the box.
+    // Two routes, because the page may get in the way of the first:
+    //   - the paste event, listened for on the window in the capture phase, so a handler of the
+    //     page's that stops the event further down can't hide it (and it works on a locked tab);
+    //   - failing that, the input event: if the sheet did land in the box, it is imported and
+    //     the box is put back as it was before the paste (kpiGridBeforePaste).
+    // Errors are toasted, never swallowed: a silent failure here looks like nothing happened.
+    function runKPISheetImport(text, route) {
+        console.info(`[PBS Analyzer] KPI sheet paste (${route}), ${text.length} chars`);
+        try { importKPISheet(text); }
+        catch (err) {
+            console.error("[PBS Analyzer] KPI sheet import failed", err);
+            showToast(`Couldn't import the KPI sheet: ${err.message}`, "error");
+        }
+    }
+
+    window.addEventListener("paste", (e) => {
+        if (e.target?.id !== "kpi-grid") return;
+        const text = e.clipboardData?.getData("text/plain") || e.clipboardData?.getData("text") || "";
+        if (!isKPISheet(text)) {
+            if (text.length > 2000) console.info("[PBS Analyzer] large paste into the KPI box, but no GROSS/NET RESERVES heading found");
+            return;
+        }
+        e.preventDefault();
+        runKPISheetImport(text, "paste");
+    }, true);
+
+    let kpiGridBeforePaste = null;
+    kpiGridEl.addEventListener("beforeinput", (e) => {
+        if (e.inputType === "insertFromPaste") kpiGridBeforePaste = kpiGridEl.value;
+    });
+    kpiGridEl.addEventListener("input", (e) => {
+        if (e.inputType !== "insertFromPaste" || !isKPISheet(kpiGridEl.value)) return;
+        const pasted = kpiGridEl.value;
+        kpiGridEl.value = isKPISheet(kpiGridBeforePaste) ? "" : (kpiGridBeforePaste ?? "");
+        kpiGridBeforePaste = null;
+        runKPISheetImport(pasted, "input");
+    });
+
+    // The TTL flags of the tab on show: a one-line note, and the flagged days in red in the grid
+    // box. A textarea can't colour single lines, so #kpi-grid-marks lays a copy of its text over
+    // it (pointer-events: none) and .ttl-marked hides the textarea's own text. Editing the text
+    // drops the copy, since the flags then no longer describe what's in the box.
+    function renderKPIImportNote() {
+        const note = document.getElementById("kpi-import-note");
+        const marks = document.getElementById("kpi-grid-marks");
+        if (!note || !marks) return;
+        const kpi = activeKPICategory ? loadKPI(activeKPICategory) : null;
+        const mm = kpi?.totalMismatches || [];
+        note.style.display = mm.length ? "" : "none";
+        note.textContent = !mm.length ? ""
+            : "⚠ TTL mismatch on the colored days"
+              + (mm.some(m => m.date === "Reserve Lines") ? " and the Reserve Lines row" : "") + ".";
+        note.title = mm.map(m => `${m.date}: TTL ${m.ttl}, LCR+AM+PM+RE ${m.sum}`).join("\n");
+
+        const days = new Set(mm.map(m => m.date));
+        const text = kpiGridEl.value;
+        const on = days.size > 0 && text === (kpi?.gridText || "");
+        kpiGridEl.classList.toggle("ttl-marked", on);
+        marks.style.display = on ? "" : "none";
+        if (!on) { marks.innerHTML = ""; return; }
+        const esc = (t) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+        marks.innerHTML = text.split("\n").map(line => {
+            const md = line.match(/^\s*(\d{1,2})[\/-](\d{1,2})[\/-]/);
+            return md && days.has(`${Number(md[1])}/${Number(md[2])}`)
+                ? `<span class="ttl-bad">${esc(line)}</span>` : esc(line);
+        }).join("\n") + "\n";
+        // Copy the box's own font and spacing, so the copy lines up even if the page's styles
+        // change the textarea's font
+        const cs = getComputedStyle(kpiGridEl);
+        for (const k of ["fontFamily", "fontSize", "fontWeight", "lineHeight", "letterSpacing",
+            "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
+            "borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth"]) marks.style[k] = cs[k];
+        marks.scrollTop = kpiGridEl.scrollTop;
+        marks.scrollLeft = kpiGridEl.scrollLeft;
+    }
+    kpiGridEl.addEventListener("scroll", () => {
+        const marks = document.getElementById("kpi-grid-marks");
+        if (marks) { marks.scrollTop = kpiGridEl.scrollTop; marks.scrollLeft = kpiGridEl.scrollLeft; }
+    });
+    kpiGridEl.addEventListener("input", () => {
+        if (kpiGridEl.classList.contains("ttl-marked")) renderKPIImportNote();
+    });
 
     // Initialise tabs from any previously saved KPI data
     const _savedCats = Object.keys(loadAllKPIs()).sort();
@@ -3353,6 +3615,43 @@ function validateForcePSD(report, kpi) {
   }
 
   #kpi-box.kpi-locked #kpi-lock-note { display: block; }
+
+  #kpi-import-note {
+    margin: 6px 12px 0;
+    padding: 6px 8px;
+    font-size: 12px;
+    color: #fde68a;
+    background: #422006;
+    border: 1px solid #92400e;
+    border-radius: 4px;
+  }
+  #kpi-import-note b { color: #fff; }
+
+  /* The red TTL days: a copy of the grid text laid exactly over the textarea */
+  #kpi-grid-wrap { position: relative; }
+  #kpi-grid { display: block; font-family: ui-monospace, Menlo, Consolas, monospace; line-height: 1.4; }
+  #kpi-grid-marks {
+    position: absolute;
+    inset: 0;
+    box-sizing: border-box;
+    padding: 8px;
+    border: 1px solid transparent;
+    font: 12px/1.4 ui-monospace, Menlo, Consolas, monospace;
+    white-space: pre;
+    overflow: hidden;
+    color: #fff;
+    pointer-events: none;
+  }
+  #kpi-box.kpi-locked #kpi-grid-marks { padding-left: 0; color: #e2e8f0; }
+  #kpi-grid.ttl-marked { color: transparent !important; caret-color: #fff; }
+  /* Same font as the box, whatever the page's own span rules say; only the colour differs */
+  #kpi-grid-marks .ttl-bad {
+    all: unset;
+    font: inherit !important;
+    letter-spacing: inherit !important;
+    white-space: inherit !important;
+    color: #f87171 !important;
+  }
 
   .kpi-no-tabs {
     padding: 4px 8px;
