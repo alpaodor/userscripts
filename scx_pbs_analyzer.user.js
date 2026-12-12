@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PBS Analyzer 5
 // @namespace    reserve-analyzer
-// @version      5.6
+// @version      5.6.1
 // @description  Used to analyse a NavBlue Blue PBS Run for Sun Country Airlines. On report pages it reads the Stats/Dynamic Stats/Unstacking report on screen; on the PBS run list it downloads all three for the selected run, and colors the run list (Run Highlighter). It persists KPI data and compares output to the CBA. Co-authored by Ryan Odorizzi, OpenAI, and ClaudeAI.
 // @match        https://scx.pbs.vmc.navblue.cloud/class/report.html
 // @match        https://scx-uat.pbs.vmc.navblue.cloud/class/report.html
@@ -93,7 +93,7 @@
 
     // ---------------- Version & Change Log ----------------
     // Keep SCRIPT_VERSION in sync with the @version metadata above.
-    const SCRIPT_VERSION = "5.6";
+    const SCRIPT_VERSION = "5.6.1";
 
     // Change log: the five most recent releases, newest first. When adding a release, drop the
     // oldest so five remain — across major versions too (it is not cleared on a major bump).
@@ -101,6 +101,12 @@
     const CHANGELOG = {
         major: 5,
         releases: [
+            {
+                version: "5.6.1",
+                notes: [
+                    "A run whose name has a word starting with \"start\" (ALPA starter, for example) now downloads and loads. Before, the Stats report's name was cut short at that word, so the reports seemed to name different runs and nothing was loaded.",
+                ],
+            },
             {
                 version: "5.6",
                 notes: [
@@ -126,13 +132,6 @@
                 notes: [
                     "On the Max Stack Height screen, each day's box shows that day's open trips for the run open in the analyzer, in the middle of the box: red when they are over the run's max stack height, as in the Reserve Grid's Open Trips column, followed by the max stack height and the run's name.",
                     "Run Highlighter: four slots under Mark Color save colours for quick picking. Click an empty slot (+) to save the current colour there, click a saved colour to pick it, and use the ✕ on a saved colour to empty its slot.",
-                ],
-            },
-            {
-                version: "5.4",
-                notes: [
-                    "On the run setup screen, each day's Min box now shows that day's reserve Diff on its right, for the run open in the analyzer, as a reference while you type new Mins: the Diff in green, grey or red as in the Reserve Grid, then the coverage and Required it came from (NET 9 / Req 12, for example). It follows the panel's Compare Gross toggle.",
-                    "A caption beside the Min heading names the run and says NET or GROSS. It turns amber when that run's category isn't the Group selected on the screen.",
                 ],
             },
         ],
@@ -224,7 +223,7 @@
 
     const PATTERNS = {
         //Report Headers
-        RUN_DETAIL_w_NAME: /(Run Detail Report)\b.+?Name:?\s+(.+?)\s+Start/i,
+        RUN_DETAIL_w_NAME: /(Run Detail Report)\b.+?Name:?\s+(.+?)\s+Start\b/i, // \b: a run named "ALPA starter" must not stop at "start"
         DYNAMIC_STATS_w_NAME: /(\s*Dynamic\s+Stats\s+Report).+Name:?\s+(.+)\b\s+Start/i,
         UNSTACKING_REPORT_w_NAME: /(Unstacking Report).+?Run:?\s+(.+?)\s+Unstacking/i,
         CATEGORY: /Category:\s+(\w\w\w-\w\w\w-\w\w)/i,
