@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PBS Analyzer 5
 // @namespace    reserve-analyzer
-// @version      5.6.1
+// @version      5.7
 // @description  Used to analyse a NavBlue Blue PBS Run for Sun Country Airlines. On report pages it reads the Stats/Dynamic Stats/Unstacking report on screen; on the PBS run list it downloads all three for the selected run, and colors the run list (Run Highlighter). It persists KPI data and compares output to the CBA. Co-authored by Ryan Odorizzi, OpenAI, and ClaudeAI.
 // @match        https://scx.pbs.vmc.navblue.cloud/class/report.html
 // @match        https://scx-uat.pbs.vmc.navblue.cloud/class/report.html
@@ -93,14 +93,23 @@
 
     // ---------------- Version & Change Log ----------------
     // Keep SCRIPT_VERSION in sync with the @version metadata above.
-    const SCRIPT_VERSION = "5.6.1";
+    const SCRIPT_VERSION = "5.7";
 
-    // Change log: the five most recent releases, newest first. When adding a release, drop the
-    // oldest so five remain — across major versions too (it is not cleared on a major bump).
+    // Change log, newest first: the four most recent feature versions (5.7, 5.6, …), each with
+    // all of its bug-fix releases (5.6.1, …). Adding a new feature version drops the oldest one
+    // and its fixes, across major versions too (it is not cleared on a major bump).
     // `major` is the current major version.
     const CHANGELOG = {
         major: 5,
         releases: [
+            {
+                version: "5.7",
+                notes: [
+                    "Compare: drag a run by the grab handle (⋮⋮) at the left of its row in the summary table to change the order. The letters, the reserve grid's columns and the Inputs view follow the new order.",
+                    "Compare: the ✕ at the right of a row takes that run out of the comparison. Two runs is the fewest, so with two left the ✕ is greyed out.",
+                    "Both changes carry over to your picks, so opening Compare again gives you the same runs in the same order.",
+                ],
+            },
             {
                 version: "5.6.1",
                 notes: [
@@ -132,6 +141,13 @@
                 notes: [
                     "On the Max Stack Height screen, each day's box shows that day's open trips for the run open in the analyzer, in the middle of the box: red when they are over the run's max stack height, as in the Reserve Grid's Open Trips column, followed by the max stack height and the run's name.",
                     "Run Highlighter: four slots under Mark Color save colours for quick picking. Click an empty slot (+) to save the current colour there, click a saved colour to pick it, and use the ✕ on a saved colour to empty its slot.",
+                ],
+            },
+            {
+                version: "5.4",
+                notes: [
+                    "On the run setup screen, each day's Min box now shows that day's reserve Diff on its right, for the run open in the analyzer, as a reference while you type new Mins: the Diff in green, grey or red as in the Reserve Grid, then the coverage and Required it came from (NET 9 / Req 12, for example). It follows the panel's Compare Gross toggle.",
+                    "A caption beside the Min heading names the run and says NET or GROSS. It turns amber when that run's category isn't the Group selected on the screen.",
                 ],
             },
         ],
@@ -333,6 +349,9 @@ function defaultCompareModeFor(kpi) {
 
 // Reports currently shown in the compare modal, so its toggle can re-render.
 let compareReports = null;
+// Set by the run list: told the compare window's new order (each report's cmpKey) after a drag
+// or a ✕ there, so the picks follow and Compare again opens the same runs in the same order.
+let onCompareChange = null;
 
 let activeKPICategory = null; // which category tab is active
 
@@ -402,6 +421,81 @@ let activeKPICategory = null; // which category tab is active
         }
     }
 
+    // Drag (grab handle) or ✕ in the summary: the letters follow the new order, so every view
+    // is rendered again. At least two runs stay, or there is nothing left to compare.
+    function refreshCompare() {
+        const reports = compareReports;
+        renderCompareSummary(reports);
+        renderCompareGrid(reports);
+        renderInputCompare(reports);
+        const title = raCompareBackdrop.querySelector(".ra-compare-title");
+        if (title) title.textContent = `Report Comparison — ${reports.length} runs`;
+        onCompareChange?.(reports.map(r => r.cmpKey).filter(Boolean));
+    }
+
+    function moveCompareReport(from, to) {
+        if (from === to || !compareReports?.[from]) return;
+        const [rep] = compareReports.splice(from, 1);
+        compareReports.splice(to, 0, rep);
+        refreshCompare();
+    }
+
+    function removeCompareReport(idx) {
+        if (!compareReports || compareReports.length <= 2 || !compareReports[idx]) return;
+        compareReports.splice(idx, 1);
+        refreshCompare();
+    }
+
+    // HTML5 drag on the rows, started only from the grab handle, so the rest of the row
+    // still selects as text. A line above or below the row under the pointer shows the drop.
+    function wireCompareSummary(container) {
+        const rows = [...container.querySelectorAll("tr[data-idx]")];
+        let from = null;
+        const clearMarks = () => rows.forEach(r => r.classList.remove("ra-drop-before", "ra-drop-after"));
+        rows.forEach(tr => {
+            const idx = +tr.dataset.idx;
+            const grab = tr.querySelector(".ra-cmp-grab");
+            if (grab) {
+                grab.onmousedown = () => { tr.draggable = true; };
+                grab.onmouseup = () => { tr.draggable = false; };
+            }
+            tr.ondragstart = (e) => {
+                if (!tr.draggable) { e.preventDefault(); return; }
+                from = idx;
+                e.dataTransfer.effectAllowed = "move";
+                e.dataTransfer.setData("text/plain", String(idx));
+                tr.classList.add("ra-dragging");
+            };
+            tr.ondragend = () => {
+                tr.draggable = false;
+                tr.classList.remove("ra-dragging");
+                clearMarks();
+                from = null;
+            };
+            tr.ondragover = (e) => {
+                if (from === null) return;
+                e.preventDefault();
+                e.dataTransfer.dropEffect = "move";
+                const r = tr.getBoundingClientRect();
+                const after = e.clientY > r.top + r.height / 2;
+                clearMarks();
+                tr.classList.add(after ? "ra-drop-after" : "ra-drop-before");
+            };
+            tr.ondrop = (e) => {
+                if (from === null) return;
+                e.preventDefault();
+                const r = tr.getBoundingClientRect();
+                let to = idx + (e.clientY > r.top + r.height / 2 ? 1 : 0);
+                if (from < to) to--;
+                const src = from;
+                from = null;
+                moveCompareReport(src, to);
+            };
+            const x = tr.querySelector(".ra-cmp-x");
+            if (x) x.onclick = () => removeCompareReport(idx);
+        });
+    }
+
     function setCompareView(view) {
         compareView = view === "inputs" ? "inputs" : "analysis";
         const analysis = document.getElementById("ra-compare-analysis");
@@ -426,6 +520,7 @@ let activeKPICategory = null; // which category tab is active
     <table class="ra-compare-summary-table">
       <thead>
         <tr>
+          <th class="ra-cmp-grab-col"></th>
           <th>Label</th>
           <th>Report</th>
           <th>ALV</th>
@@ -437,6 +532,7 @@ let activeKPICategory = null; // which category tab is active
           <th>Pairing Unstack %</th>
           <th>Reserve Unstack %</th>
           <th>SLG Lines</th>
+          <th class="ra-cmp-x-col"></th>
         </tr>
       </thead>
       <tbody>
@@ -487,7 +583,8 @@ let activeKPICategory = null; // which category tab is active
                 saveUnstack;
 
             html += `
-      <tr>
+      <tr data-idx="${idx}">
+        <td class="ra-cmp-grab-col"><span class="ra-cmp-grab" title="Drag to reorder">⋮⋮</span></td>
         <td>${label}</td>
         <td>${rep.name}</td>
         <td>${alv}</td>
@@ -499,6 +596,7 @@ let activeKPICategory = null; // which category tab is active
         <td>${unstack}</td>
         <td>${resUnstack}</td>
         <td>${slg}</td>
+        <td class="ra-cmp-x-col" title="${reports.length <= 2 ? "Two runs are the fewest to compare: add a run before taking one out" : "Take this run out of the comparison"}"><button type="button" class="ra-cmp-x" ${reports.length <= 2 ? "disabled" : ""}>✕</button></td>
       </tr>
     `;
         });
@@ -512,6 +610,7 @@ let activeKPICategory = null; // which category tab is active
         }
 
         container.innerHTML = html;
+        wireCompareSummary(container);
     }
 
 
@@ -4237,6 +4336,32 @@ function validateForcePSD(report, kpi) {
   background: #111827;
 }
 
+.ra-compare-summary-table .ra-cmp-grab-col,
+.ra-compare-summary-table .ra-cmp-x-col { width: 1%; padding-left: 4px; padding-right: 4px; text-align: center; }
+.ra-cmp-grab {
+  cursor: grab;
+  color: #64748b;
+  letter-spacing: -3px;
+  padding: 0 6px 0 2px;
+  user-select: none;
+}
+.ra-cmp-grab:hover { color: #ff8c00; }
+.ra-compare-summary-table tr.ra-dragging td { opacity: 0.4; }
+.ra-compare-summary-table tr.ra-drop-before td { box-shadow: inset 0 2px 0 #ff8c00; }
+.ra-compare-summary-table tr.ra-drop-after td { box-shadow: inset 0 -2px 0 #ff8c00; }
+.ra-cmp-x {
+  background: none;
+  border: 1px solid #b91c1c;
+  border-radius: 4px;
+  color: #f87171;
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1;
+  padding: 3px 6px;
+}
+.ra-cmp-x:hover:not(:disabled) { color: #fff; background: #b91c1c; border-color: #b91c1c; }
+.ra-cmp-x:disabled { opacity: 1; color: #475569; border-color: #1f2937; border-style: dashed; cursor: not-allowed; }
+
 .ra-compare-note {
   margin: -12px 0 20px;
   font-size: 12px;
@@ -5820,6 +5945,7 @@ kpi.grid = parsed.grid;
     let cmpInFlight = null; // { key, controller }
     let cmpPumping = false;
     let lastRowClick = null; // { name, ts }: the run row clicked last, to name a pick before its download
+    let compareKeysAtOpen = new Set(); // picks the open comparison started with, to tell ✕'d ones from later picks
 
     const cmpPicking = () => IS_RUN_LIST && openPane === "cmp";
     const cmpName = (item) => pulledRuns[item.key]?.name || item.name || `Run ${item.run.RunId}`;
@@ -5898,6 +6024,16 @@ kpi.grid = parsed.grid;
         renderComparePane();
     }
 
+    // The compare window was reordered or had runs taken out: the picks follow it. A pick not
+    // in the window (none today) keeps its place after the others.
+    onCompareChange = (keys) => {
+        const byKey = new Map(cmpItems.map(i => [i.key, i]));
+        const kept = keys.map(k => byKey.get(k)).filter(Boolean);
+        const rest = cmpItems.filter(i => !keys.includes(i.key) && !compareKeysAtOpen.has(i.key));
+        cmpItems.splice(0, cmpItems.length, ...kept, ...rest);
+        renderComparePane();
+    };
+
     function removeComparePick(key) {
         const at = cmpItems.findIndex(i => i.key === key);
         if (at >= 0) cmpItems.splice(at, 1);
@@ -5959,7 +6095,8 @@ kpi.grid = parsed.grid;
         if (cmpItems.length < 2 || cmpItems.some(i => cmpStatus(i) !== "ready")) return;
         for (const item of cmpItems) await reparseIfStale(item.key);
         // Each run is built the way Analyze Run builds it: its download on top of its saved report
-        const reports = cmpItems.map(i => buildReport(pulledRuns[i.key].name, pulledRuns[i.key].partials));
+        compareKeysAtOpen = new Set(cmpItems.map(i => i.key));
+        const reports = cmpItems.map(i => Object.assign(buildReport(pulledRuns[i.key].name, pulledRuns[i.key].partials), { cmpKey: i.key }));
         setPane(null);
         openCompare(reports, "analysis");
     }
