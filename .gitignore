@@ -9,3 +9,6 @@ Thumbs.db
 # Builds/archives
 *.zip
 *.tar.gz
+
+# Throwaway test scripts (may carry identity fields)
+test_*.user.js

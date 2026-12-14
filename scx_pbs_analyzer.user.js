@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PBS Analyzer 5
 // @namespace    reserve-analyzer
-// @version      5.7
+// @version      5.8
 // @description  Used to analyse a NavBlue Blue PBS Run for Sun Country Airlines. On report pages it reads the Stats/Dynamic Stats/Unstacking report on screen; on the PBS run list it downloads all three for the selected run, and colors the run list (Run Highlighter). It persists KPI data and compares output to the CBA. Co-authored by Ryan Odorizzi, OpenAI, and ClaudeAI.
 // @match        https://scx.pbs.vmc.navblue.cloud/class/report.html
 // @match        https://scx-uat.pbs.vmc.navblue.cloud/class/report.html
@@ -93,7 +93,7 @@
 
     // ---------------- Version & Change Log ----------------
     // Keep SCRIPT_VERSION in sync with the @version metadata above.
-    const SCRIPT_VERSION = "5.7";
+    const SCRIPT_VERSION = "5.8";
 
     // Change log, newest first: the four most recent feature versions (5.7, 5.6, …), each with
     // all of its bug-fix releases (5.6.1, …). Adding a new feature version drops the oldest one
@@ -102,6 +102,17 @@
     const CHANGELOG = {
         major: 5,
         releases: [
+            {
+                version: "5.8",
+                notes: [
+                    "Validate has new checks. 7.5% ALV Spread (CA and FO): across every position's published ALV in the KPIs for the month, the lowest must be no more than 7.5% below the highest.",
+                    "Short Call Coloring lists each short call type in the Stats report (AM, PM, RE, and any new one) with a green tick when it's on and a red cross when it's off. It turns red if a type the KPI grid needs is off.",
+                    "RES Min Days On and RES Min Days Off check the Stats report's Reserve-MinDaysOn / MinDaysOff against the KPI sheet's Minimum Consecutive RES Days On / Off; Days On must also be active. Paste the KPI sheet again to pick these up.",
+                    "The items you check by hand (HLV, NCW, CW thresholds) are now always the last rows of Validate.",
+                    "IOE Pairings: a Select from list button beside the Flagged as IOE box. Paste the list of trips to unflag in whatever layout it comes in; each line is read as employee, pairing and date, matched against both boxes, and the matches are selected in Flagged, ready for <<. Lines it can't place are listed with the reason, and the cleaned list can be copied.",
+                    "Validate on an IOE Pairings report run for ALL categories now checks the 8% for each position, counting each base's trips by pairing letter (M and S for MSP, C and CS for CVG, T and TS for AFW).",
+                ],
+            },
             {
                 version: "5.7",
                 notes: [
@@ -143,13 +154,6 @@
                     "Run Highlighter: four slots under Mark Color save colours for quick picking. Click an empty slot (+) to save the current colour there, click a saved colour to pick it, and use the ✕ on a saved colour to empty its slot.",
                 ],
             },
-            {
-                version: "5.4",
-                notes: [
-                    "On the run setup screen, each day's Min box now shows that day's reserve Diff on its right, for the run open in the analyzer, as a reference while you type new Mins: the Diff in green, grey or red as in the Reserve Grid, then the coverage and Required it came from (NET 9 / Req 12, for example). It follows the panel's Compare Gross toggle.",
-                    "A caption beside the Min heading names the run and says NET or GROSS. It turns amber when that run's category isn't the Group selected on the screen.",
-                ],
-            },
         ],
     };
 
@@ -176,6 +180,7 @@
         UNSTACKING_NORMAL: 30.0,
         UNSTACKING_HOLIDAY: 50.0,
         SLG_PERCENT: 0.1,
+        ALV_SPREAD: 0.075, // a seat's lowest published ALV at most 7.5% below its highest
         HOLIDAY_MONTHS: { 1: 'jan', 7: 'jul', 11: 'nov', 12: 'dec' }
     };
 
@@ -286,9 +291,12 @@
         TOTAL_RESERVES: /Total\s+Reserves:\s+(\d+)/i,
         TOTAL_RESERVE_DAYS: /(?:Total\s+)?Reserve\s+Days\s+On\s+Awarded:\s+(\d+)/i,
         RESERVE_LINES: /Reserve\s+Lines:\s+(\d+)/i,
-        AM_COLOR: /ShortCall_AM\s+Use\s*=\s*(\d)/i,
-        PM_COLOR: /ShortCall_PM\s+Use\s*=\s*(\d)/i,
-        RE_COLOR: /ShortCall_RE\s+Use\s*=\s*(\d)/i,
+        // Every short call type in the Stats Options, whatever follows the "_" (AM, PM, RE, …)
+        SHORT_CALL_USE: /ShortCall_(\w+)\s+Use\s*=\s*(\S+)/gi,
+        // Reserve cadence rules in the Stats Options: the group's run of "Key = value" lines
+        // (a group header has no "=", so the run stops at the next group)
+        RES_MIN_DAYS_ON: /Reserve-MinDaysOn((?:\s+\w+\s*=\s*\S+)+)/i,
+        RES_MIN_DAYS_OFF: /Reserve-MinDaysOff((?:\s+\w+\s*=\s*\S+)+)/i,
 
         //Unstacking and SLG
         PRIORITY_STACK_DATE: /(?<!Secondary)Priority ?Stack ?Date ?[:=]\s+(\d{4}-?\d{2}-?\d{2})/i, // stats or dynamic	
@@ -1027,8 +1035,18 @@ container.innerHTML = `
     // innerText keeps the breaks, so it is what the category is read from; textContent only
     // finds the element (innerText on every element would force a layout each time).
     const IOE_PAIRINGS_FIND = /IOE\s*Pairings\s*Period:/i;
-    // The category stops at whitespace or the "Employee" heading that follows it.
-    const IOE_PAIRINGS_HEADER = /IOE\s*Pairings\s*Period:\s*(\S+?)\s*Category:\s*([A-Z0-9][A-Z0-9-]*?)(?=\s|Employee|$)/i;
+    // Category: one position, or several when the report was run for ALL categories
+    // ("Category: MSP-737-CA CVG-737-CA AFW-737-CA"). The list runs up to the "Employee" heading;
+    // the categories are then picked out by shape, so the glued textContent form
+    // ("MSP-737-CACVG-737-CA…") reads the same.
+    const IOE_PAIRINGS_HEADER = /IOE\s*Pairings\s*Period:\s*(\S+?)\s*Category:\s*([\s\S]{0,300}?)(?=Employee|$)/i;
+    const IOE_CATEGORY = /([A-Z]{3})-([A-Z0-9]{2,4})-(CA|FO)/g;
+    const ioeCategories = (blob) => [...new Set([...String(blob || "").toUpperCase().matchAll(IOE_CATEGORY)].map(m => m[0]))];
+    // An ALL-categories report lists every base's trips together; the pairing number's letters
+    // tell the base: M or S → MSP, C or CS → CVG, T or TS → AFW. Longest prefix first. A prefix
+    // not listed here is reported as not matched to a base.
+    const IOE_PAIRING_BASE = [["CS", "CVG"], ["TS", "AFW"], ["M", "MSP"], ["S", "MSP"], ["C", "CVG"], ["T", "AFW"]];
+    const ioePairingBase = (pairing) => (IOE_PAIRING_BASE.find(([p]) => String(pairing).startsWith(p)) || [])[1] || null;
 
     // The page also carries the report's raw text, newlines intact, in the hidden Save field:
     // <input id="report_hidden_nws" value="<Call>…<ReportText><![CDATA[IOE Pairings …]]></ReportText>…">
@@ -1042,7 +1060,7 @@ container.innerHTML = `
         const raw = rawReportText();
         if (raw != null) {
             const m = IOE_PAIRINGS_HEADER.exec(raw);
-            if (m) return { period: m[1], category: m[2].toUpperCase(), raw };
+            if (m) { const cats = ioeCategories(m[2]); return { period: m[1], category: cats[0] || null, categories: cats, raw }; }
         }
         // The innermost element holding the header (an outer one also holds the pairings)
         let best = null;
@@ -1055,7 +1073,8 @@ container.innerHTML = `
         if (best) {
             const text = typeof best.innerText === "string" && best.innerText ? best.innerText : best.textContent;
             const m = IOE_PAIRINGS_HEADER.exec(text);
-            return { period: m ? m[1] : null, category: m ? m[2].toUpperCase() : null, raw: text };
+            const cats = m ? ioeCategories(m[2]) : [];
+            return { period: m ? m[1] : null, category: cats[0] || null, categories: cats, raw: text };
         }
         return null;
     }
@@ -1075,13 +1094,8 @@ container.innerHTML = `
     function countIOETrips(text) {
         const section = IOE_LIST_SECTION.exec(text || "");
         if (!section) return null; // not the whole report
-        const employees = new Set();
-        let trips = 0;
-        for (const m of section[1].matchAll(IOE_LIST_ROW)) {
-            trips++;
-            employees.add(m[1]);
-        }
-        return { trips, employees: employees.size };
+        const rows = [...section[1].matchAll(IOE_LIST_ROW)].map(m => ({ emp: m[1], pairing: m[2].toUpperCase(), date: m[3] }));
+        return { trips: rows.length, employees: new Set(rows.map(r => r.emp)).size, rows };
     }
 
     function formatDate(yyyymmdd) {
@@ -1453,6 +1467,9 @@ function parseKPIGrid(text) {
             const alvText = summaryValue(seat, h.base, /^Average\s+Line\s+Value$/i);
             // Trips are counted per base, and the sheet prints the row on one side only (the
             // FO side), so a seat without it takes the other seat's figure for the same base.
+            // Reserve cadence, per position (seat and base)
+            const daysOnText = summaryValue(seat, h.base, /^Min(imum)?\.?\s+Consecutive\s+RES(ERVE)?\s+Days\s+On$/i);
+            const daysOffText = summaryValue(seat, h.base, /^Min(imum)?\.?\s+Consecutive\s+RES(ERVE)?\s+Days\s+Off$/i);
             const tripsLabel = /^Number\s+of\s+Trips$/i;
             const tripsText = summaryValue(seat, h.base, tripsLabel)
                 ?? KPI_SHEET_SEATS.map(s => summaryValue(s.seat, h.base, tripsLabel)).find(v => v != null) ?? null;
@@ -1465,6 +1482,8 @@ function parseKPIGrid(text) {
                 alvText,
                 alvTarget: parseKPIALV(alvText),
                 totalTrips: num(tripsText || ""),
+                resDaysOn: num(daysOnText || ""),
+                resDaysOff: num(daysOffText || ""),
                 totalMismatches,
                 errors: lines.length ? parsed.errors : ["no date rows under its heading"],
             });
@@ -1596,9 +1615,9 @@ function parseKPIGrid(text) {
                         high: null,
                     },
                 },
-                amColor: null,
-                pmColor: null,
-                reColor: null,
+                shortCalls: null, // [{ type: "AM", on: true | false | null, raw }] in report order; null = Stats not read
+                resMinDaysOn: null,  // { minDays, isActive } from Reserve-MinDaysOn; null = not in the report
+                resMinDaysOff: null, // { minDays } from Reserve-MinDaysOff
                 lcColor: null,
                 reserveGrid: {}
             },
@@ -2097,38 +2116,76 @@ function parseKPIGrid(text) {
     // against Max IOE Withheld — 8% of the category's Total Trips KPI (computeMaxIOE, the figure
     // the panel shows for FO runs) — instead of running the CBA checks. The saved KPI for the
     // report's category wins; the field is used only while it shows that category (or the draft).
-    // A month with no IOE pairings lists no rows: that is 0 trips.
+    // A month with no IOE pairings lists no rows: that is 0 trips. A report run for ALL categories
+    // names several positions in its header; each gets its own 8% row, counting the trips whose
+    // pairing number starts with its base's letters (IOE_PAIRING_BASE: S is MSP, CS CVG, TS AFW).
     function validatePairingsReport(info) {
-        const category = info.category || activeKPICategory;
+        const cats = info.categories?.length ? info.categories : [info.category || activeKPICategory].filter(Boolean);
+        const multi = cats.length > 1;
+        const category = multi ? cats.join(" ") : cats[0] || null;
         const counted = countIOETrips(info.raw);
         const results = [];
+        const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
 
-        let count = null;
         if (counted) {
-            count = counted.trips;
-            results.push({ label: "IOE Trips", status: "green", message: count
-                ? `${count} trips (${counted.employees} employee${counted.employees === 1 ? "" : "s"})`
+            results.push({ label: "IOE Trips", status: "green", message: counted.trips
+                ? `${plural(counted.trips, "trip")} (${plural(counted.employees, "employee")})${multi ? ` across ${cats.length} positions` : ""}`
                 : "0 — no IOE pairings on this report" });
         } else {
             results.push({ label: "IOE Trips", status: "default", message: "Couldn't find the list's end (End of IOE Pairing List) — is the whole report loaded?" });
         }
 
-        let totalTrips = loadKPI(category)?.totalTrips ?? null;
-        if (totalTrips == null && (activeKPICategory == null || activeKPICategory === category)) {
-            const text = (document.querySelector("#kpi-trips")?.value ?? "").trim();
-            totalTrips = text === "" ? null : Number(text);
-        }
-        const maxIOE = Number.isFinite(totalTrips) ? computeMaxIOE(totalTrips) : null;
-        const capLabel = "Max IOE Withheld (8%)";
+        // Total Trips: the saved KPI for the position; the KPI box's field only for a
+        // one-position report, while it shows that position (or the draft)
+        const totalTripsFor = (cat) => {
+            let t = loadKPI(cat)?.totalTrips ?? null;
+            if (t == null && !multi && (activeKPICategory == null || activeKPICategory === cat)) {
+                const text = (document.querySelector("#kpi-trips")?.value ?? "").trim();
+                t = text === "" ? null : Number(text);
+            }
+            return t;
+        };
 
-        if (maxIOE == null) {
-            results.push({ label: capLabel, status: "default", message: `No Total Trips KPI${category ? ` for ${category}` : ""} — set it in the KPI box` });
-        } else if (count == null) {
-            results.push({ label: capLabel, status: "default", message: `Max ${maxIOE} (8% of ${totalTrips}) — no trip count to check` });
-        } else {
+        // The 8% check for one position against `count` of its trips
+        const capRow = (cat, count, label) => {
+            const totalTrips = totalTripsFor(cat);
+            const maxIOE = Number.isFinite(totalTrips) ? computeMaxIOE(totalTrips) : null;
+            if (maxIOE == null) return { label, status: "default", message: `${count == null ? "" : `${plural(count, "trip")} · `}No Total Trips KPI${cat ? ` for ${cat}` : ""} — set it in the KPI box` };
+            if (count == null) return { label, status: "default", message: `Max ${maxIOE} (8% of ${totalTrips}) — no trip count to check` };
             const ok = count <= maxIOE;
-            results.push({ label: capLabel, status: ok ? "green" : "red",
-                message: `${count} of max ${maxIOE} (8% of ${totalTrips} Total Trips)${ok ? "" : ` — ${count - maxIOE} over`}` });
+            return { label, status: ok ? "green" : "red",
+                message: `${count} of max ${maxIOE} (8% of ${totalTrips} Total Trips)${ok ? "" : ` — ${count - maxIOE} over`}` };
+        };
+
+        if (!multi) {
+            // One position: every trip listed is that position's
+            results.push(capRow(cats[0] || null, counted ? counted.trips : null, "Max IOE Withheld (8%)"));
+            return { category, results };
+        }
+
+        // ALL categories: each trip goes to its base by the pairing number's first letter
+        const byBase = {};
+        const unmatched = [];
+        for (const r of counted?.rows || []) {
+            const base = ioePairingBase(r.pairing);
+            if (base) byBase[base] = (byBase[base] || 0) + 1;
+            else unmatched.push(r.pairing);
+        }
+        for (const cat of cats) {
+            const base = cat.split("-")[0];
+            results.push(capRow(cat, counted ? (byBase[base] || 0) : null, `${cat} (8%)`));
+        }
+        // Trips of a base none of the header's positions is for
+        const listed = new Set(cats.map(c => c.split("-")[0]));
+        const stray = Object.entries(byBase).filter(([b]) => !listed.has(b));
+        if (stray.length) {
+            results.push({ label: "Other bases", status: "yellow",
+                message: stray.map(([b, n]) => `${plural(n, "trip")} for ${b}`).join(", ") + " — no position for it in the report header" });
+        }
+        if (unmatched.length) {
+            const prefixes = [...new Set(unmatched.map(p => (p.match(/^[A-Z]+/) || [p[0]])[0]))].join(", ");
+            results.push({ label: "No base", status: "yellow",
+                message: `${plural(unmatched.length, "trip")} with a pairing starting ${prefixes} (${[...new Set(unmatched)].slice(0, 6).join(", ")}${unmatched.length > 6 ? ", …" : ""}) not counted for any base` });
         }
         return { category, results };
     }
@@ -2217,6 +2274,8 @@ function parseKPIGrid(text) {
             };
             if (p.alvTarget != null) kpi.alvTarget = p.alvTarget;
             if (p.totalTrips != null) kpi.totalTrips = p.totalTrips;
+            if (p.resDaysOn != null) kpi.resDaysOn = p.resDaysOn;
+            if (p.resDaysOff != null) kpi.resDaysOff = p.resDaysOff;
             if (p.totalMismatches.length) kpi.totalMismatches = p.totalMismatches;
             saveKPI(p.category, kpi);
         }
@@ -3511,6 +3570,60 @@ function validateForcePSD(report, kpi) {
         };
     }
 
+    // Short call coloring from the Stats Options: each ShortCall_<type> is reported on or off.
+    // A type the KPI grid requires (some day above 0) that is turned off fails.
+    function validateShortCalls(report, kpi) {
+        const label = "Short Call Coloring";
+        const calls = report?.stats?.shortCalls;
+        if (!Array.isArray(calls) || !calls.length) {
+            return { label, status: "default", message: "Missing: no ShortCall lines (needs the Stats report)" };
+        }
+        const grid = kpi?.grid && typeof kpi.grid === "object" ? Object.values(kpi.grid) : [];
+        const required = (type) => grid.some(d => Number(d?.[type]) > 0);
+
+        // Each type gets a small CSS-drawn icon (green tick / red cross / amber ?) so an OFF
+        // doesn't read like the ONs around it
+        const chip = (cls, text) => `<span class="ra-sc ra-sc-${cls}"><i class="ra-sc-icon"></i>${text}</span>`;
+        let status = "green";
+        const parts = calls.map(c => {
+            if (c.on === null) {
+                if (status === "green") status = "yellow";
+                return chip("unknown", `${c.type} Use = ${c.raw}?`);
+            }
+            if (!c.on && grid.length && required(c.type)) {
+                status = "red";
+                return chip("off", `${c.type} <b>OFF</b> (KPI requires ${c.type})`);
+            }
+            return chip(c.on ? "on" : "off", `${c.type} ${c.on ? "ON" : "OFF"}`);
+        });
+        if (!grid.length && status === "green") status = "default"; // nothing to check it against
+        return { label, status, message: parts.join("") + (grid.length ? "" : ' <span class="ra-sc-note">(no KPI grid to check against)</span>') };
+    }
+
+    // Reserve cadence: the Stats Options' Reserve-MinDaysOn / -MinDaysOff MinDays must equal the
+    // KPI sheet's Minimum Consecutive RES Days On / Off for the position; Days On must be active.
+    function validateResCadence(report, kpi, which) {
+        const on = which === "on";
+        const label = `RES Min Days ${on ? "On" : "Off"}`;
+        const rule = on ? report?.stats?.resMinDaysOn : report?.stats?.resMinDaysOff;
+        const want = on ? kpi?.resDaysOn : kpi?.resDaysOff;
+        const kpiText = typeof want === "number" ? `KPI ${want}` : "no KPI value (paste the KPI sheet)";
+
+        if (!rule) return { label, status: "default", message: `Missing: no Reserve-MinDays${on ? "On" : "Off"} (needs the Stats report)` };
+        if (rule.minDays == null) return { label, status: "red", message: `MinDays not readable · ${kpiText}` };
+        if (on && rule.isActive === false) {
+            return { label, status: "red", message: `Not active (IsActive = 0) · MinDays ${rule.minDays} · ${kpiText}` };
+        }
+        const active = on ? (rule.isActive ? " · Active" : " · IsActive missing") : "";
+        if (typeof want !== "number") return { label, status: "default", message: `MinDays ${rule.minDays}${active} · ${kpiText}` };
+        const ok = rule.minDays === want && (!on || rule.isActive === true);
+        return {
+            label,
+            status: ok ? "green" : "red",
+            message: `MinDays ${rule.minDays} ${rule.minDays === want ? "=" : "≠"} ${kpiText}${active}`
+        };
+    }
+
     function validateFollowedBy(report) {
         const fb = report?.stats?.followedBy ?? null;
         if (fb == null) return {
@@ -3553,11 +3666,36 @@ function validateForcePSD(report, kpi) {
         };
     }
 
-    function validateALVAcrossCategory() {
+    // 7.5% check, per seat: across every saved KPI tab for that seat (MSP-737-CA, DTW-737-CA, …),
+    // the lowest published ALV may be at most 7.5% below the highest. Only tabs for the same bid
+    // month as the validated run's KPI count, when both know their month.
+    function validateALVSpread(seat, kpi) {
+        const label = `7.5% ALV Spread (${seat})`;
+        const bm = kpi?.meta?.bidMonth ?? null, by = kpi?.meta?.bidYear ?? null;
+        const sameMonth = (k) => !(bm && k?.meta?.bidMonth && k.meta.bidMonth !== bm) &&
+            !(by && k?.meta?.bidYear && k.meta.bidYear !== by);
+        const alvs = Object.entries(loadAllKPIs())
+            .filter(([cat, k]) => cat.toUpperCase().endsWith(`-${seat}`) && typeof k?.alvTarget === "number" && sameMonth(k))
+            .map(([cat, k]) => ({ cat, alv: k.alvTarget }))
+            .sort((a, b) => b.alv - a.alv);
+
+        if (alvs.length < 2) {
+            return {
+                label,
+                status: "default",
+                message: alvs.length
+                    ? `Only ${alvs[0].cat} has a published ALV: add the other ${seat} positions' KPIs to check`
+                    : `Missing: no ${seat} position has a published ALV in the KPIs`
+            };
+        }
+        const hi = alvs[0], lo = alvs[alvs.length - 1];
+        const spread = (hi.alv - lo.alv) / hi.alv;
+        const ok = lo.alv * 1000 >= hi.alv * (1000 - LOA.ALV_SPREAD * 1000); // whole numbers: no float edge at exactly 7.5%
         return {
-            label: "7.5% ALV Difference",
-            status: "default",
-            message: "Were the ALVs across categories within 7.5%?"
+            label,
+            status: ok ? "green" : "red",
+            message: `Lowest ${lo.cat} ${minutesToHHMM(lo.alv)} is ${(spread * 100).toFixed(2)}% below highest ` +
+                `${hi.cat} ${minutesToHHMM(hi.alv)} (max 7.5%, lowest allowed ${minutesToHHMM(Math.ceil(hi.alv * (1 - LOA.ALV_SPREAD)))}; ${alvs.length} positions)`
         };
     }
     function runAllValidations(report, kpi) {
@@ -3579,11 +3717,17 @@ function validateForcePSD(report, kpi) {
             validateForcePSD(report, kpi),
 
             validate14LC(report),
+            validateShortCalls(report, kpi),
+            validateResCadence(report, kpi, "on"),
+            validateResCadence(report, kpi, "off"),
             validateFollowedBy(report),
 
+            validateALVSpread("CA", kpi),
+            validateALVSpread("FO", kpi),
+
+            // Checked by hand: always last
             validateNotesHLV(),
             validateNotesNCW(),
-            validateALVAcrossCategory(),
             validateNotesThresholdChanges()
         ];
     }
@@ -4562,6 +4706,53 @@ function validateForcePSD(report, kpi) {
   font-family: monospace;
 }
 
+/* Short Call Coloring: one chip per call type, icon drawn in CSS (no emoji) */
+.ra-sc { display: inline-flex; align-items: center; gap: 4px; margin-right: 12px; white-space: nowrap; }
+.ra-sc-icon {
+  position: relative;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  font-style: normal;
+}
+.ra-sc-on .ra-sc-icon { background: #16a34a; }
+.ra-sc-on .ra-sc-icon::after {
+  content: "";
+  position: absolute;
+  left: 5px;
+  top: 2px;
+  width: 3px;
+  height: 7px;
+  border: solid #fff;
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+.ra-sc-off .ra-sc-icon { background: #dc2626; }
+.ra-sc-off .ra-sc-icon::before,
+.ra-sc-off .ra-sc-icon::after {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 6px;
+  width: 8px;
+  height: 2px;
+  background: #fff;
+  transform: rotate(45deg);
+}
+.ra-sc-off .ra-sc-icon::after { transform: rotate(-45deg); }
+.ra-sc-off { color: #fca5a5; }
+.ra-sc-unknown .ra-sc-icon { background: #ca8a04; }
+.ra-sc-unknown .ra-sc-icon::after {
+  content: "?";
+  position: absolute;
+  inset: 0;
+  color: #fff;
+  font: bold 10px/14px sans-serif;
+  text-align: center;
+}
+.ra-sc-note { color: #94a3b8; }
+
 #ra-modal-validate-backdrop {
     position: fixed;
     inset: 0;
@@ -4822,6 +5013,31 @@ function validateForcePSD(report, kpi) {
 #ra-pt-pop .pt-off { color: #555; }
 #ra-pt-pop tr.pt-miss .pt-date { color: #fbbf24; }
 #ra-pt-pop .pt-foot { display: flex; gap: 8px; margin-top: 10px; align-items: center; }
+/* IOE Pairings: Select from list, beside the Flagged as IOE box (run list) */
+#ra-ioe-btn { position: fixed; z-index: 2147483641; padding: 7px 14px; border: 0; border-radius: 7px; cursor: pointer;
+  background: #2563eb; color: #fff; font: 600 13px/1.3 system-ui, sans-serif; box-shadow: 0 2px 6px rgba(0,0,0,.35); }
+#ra-ioe-pop { position: fixed; z-index: 2147483642; width: 560px; max-width: calc(100vw - 8px); max-height: calc(100vh - 16px);
+  display: flex; flex-direction: column; box-sizing: border-box; background: #1d1d1d; color: #eee; border: 1px solid #333; border-radius: 8px; padding: 10px 12px;
+  font: 12px/1.35 system-ui, sans-serif; box-shadow: 0 6px 24px rgba(0,0,0,.45); }
+#ra-ioe-pop .h { display: flex; justify-content: space-between; align-items: center; font-size: 13px; margin-bottom: 6px; }
+#ra-ioe-pop .sub { color: #94a3b8; margin-bottom: 6px; }
+#ra-ioe-pop textarea { width: 100%; height: 110px; box-sizing: border-box; font: 12px ui-monospace, Menlo, monospace; background: #111; color: #eee; border: 1px solid #444; }
+#ra-ioe-pop button { border: 0; border-radius: 5px; cursor: pointer; background: #334155; color: #cbd5e1; font-size: 12px; padding: 5px 10px; }
+#ra-ioe-pop button:disabled { opacity: .4; cursor: default; }
+#ra-ioe-pop .go { background: #2563eb; color: #fff; font-weight: 600; }
+#ra-ioe-pop .sum { margin: 8px 0 4px; }
+#ra-ioe-pop .sum b { color: #fff; }
+/* Only the results table scrolls; it shrinks to whatever room the window leaves, so the buttons stay in view */
+#ra-ioe-pop > * { flex: none; }
+#ra-ioe-pop .grid { flex: 0 1 auto; min-height: 60px; overflow: auto; border: 1px solid #333; }
+#ra-ioe-pop table { width: 100%; border-collapse: collapse; font: 12px ui-monospace, Menlo, monospace; }
+#ra-ioe-pop th { position: sticky; top: 0; background: #262626; color: #cbd5e1; text-align: left; padding: 3px 6px; }
+#ra-ioe-pop td { padding: 2px 6px; border-top: 1px solid #2a2a2a; white-space: nowrap; }
+#ra-ioe-pop td.raw { color: #6b7280; white-space: normal; overflow-wrap: anywhere; font-family: system-ui, sans-serif; }
+#ra-ioe-pop .s-flagged { color: #4ade80; } #ra-ioe-pop .s-unflagged { color: #94a3b8; }
+#ra-ioe-pop .s-missing, #ra-ioe-pop .s-problem, #ra-ioe-pop .s-ambiguous { color: #fbbf24; } #ra-ioe-pop .s-duplicate { color: #6b7280; }
+#ra-ioe-pop .foot { display: flex; gap: 8px; margin-top: 10px; align-items: center; flex-wrap: wrap; }
+#ra-ioe-pop .msg { margin-top: 8px; color: #93c5fd; white-space: pre-line; }
 `;
     document.head.appendChild(style);
 
@@ -5129,15 +5345,35 @@ function validateForcePSD(report, kpi) {
             partial.stats.lcColor = max14[2] === "1";
         }
 
-        // Reserve Coloring Used?
-        const amUse = txt.match(PATTERNS.AM_COLOR);
-        if (amUse) partial.stats.amColor = amUse[1] === "1";
+        // Reserve coloring: which short call types were used (Use = 1 on, Use = false off).
+        // Types are read from the report, so a new one (ShortCall_XX) shows up on its own.
+        const shortCalls = [];
+        for (const m of txt.matchAll(PATTERNS.SHORT_CALL_USE)) {
+            const type = m[1].toUpperCase();
+            if (shortCalls.some(c => c.type === type)) continue;
+            const v = m[2].toLowerCase();
+            const on = v === "1" || v === "true" ? true : v === "0" || v === "false" ? false : null;
+            shortCalls.push({ type, on, raw: m[2] });
+        }
+        if (shortCalls.length) partial.stats.shortCalls = shortCalls;
 
-        const pmUse = txt.match(PATTERNS.PM_COLOR);
-        if (pmUse) partial.stats.pmColor = pmUse[1] === "1";
-
-        const reUse = txt.match(PATTERNS.RE_COLOR);
-        if (reUse) partial.stats.reColor = reUse[1] === "1";
+        // Reserve cadence: MinDays (and IsActive for Days On), checked against the KPI's
+        // Minimum Consecutive RES Days On / Off
+        const ruleValue = (block, key) => {
+            const m = block.match(new RegExp("\\b" + key + "\\s*=\\s*(\\S+)", "i"));
+            return m ? m[1] : null;
+        };
+        const intOrNull = (v) => v != null && /^\d+$/.test(v) ? parseInt(v, 10) : null;
+        const daysOn = txt.match(PATTERNS.RES_MIN_DAYS_ON);
+        if (daysOn) {
+            const active = ruleValue(daysOn[1], "IsActive");
+            partial.stats.resMinDaysOn = {
+                minDays: intOrNull(ruleValue(daysOn[1], "MinDays")),
+                isActive: active == null ? null : active === "1" || active.toLowerCase() === "true",
+            };
+        }
+        const daysOff = txt.match(PATTERNS.RES_MIN_DAYS_OFF);
+        if (daysOff) partial.stats.resMinDaysOff = { minDays: intOrNull(ruleValue(daysOff[1], "MinDays")) };
 
         // ---- FOLLOWED BY TIME ----
         partial.stats.followedBy = matchMinutes(txt, PATTERNS.FOLLOWED_BY);
@@ -6167,7 +6403,7 @@ kpi.grid = parsed.grid;
         "RESERVE_GRID", "COLORING_GRID",
         "FOLLOWED_BY", "NORM_WINDOW_LOW", "NORM_WINDOW_HIGH", "MIN_CW_LOW", "MIN_CW_HIGH", "MIN_CW_THRESH",
         "MAX_CW_LOW", "MAX_CW_HIGH", "RLL_CW_LOW", "RLL_CW_THRESH", "MIN_CREDITS_ALLOWED", "MAX_CREDITS_ALLOWED",
-        "MAX_14LC", "AM_COLOR", "PM_COLOR", "RE_COLOR", "PRIORITY_STACK_DATE", "SECONDARY_PRIORITY_STACK_DATE",
+        "MAX_14LC", "SHORT_CALL_USE", "RES_MIN_DAYS_ON", "RES_MIN_DAYS_OFF", "PRIORITY_STACK_DATE", "SECONDARY_PRIORITY_STACK_DATE",
         "USE_PRIORITY_STACK_DATE", "USE_SECONDARY_PRIORITY_STACK_DATE", "FORCE_PSD", "USE_UNSTACKING",
     ]);
     function traceLabel(key) {
@@ -7645,6 +7881,309 @@ kpi.grid = parsed.grid;
         place();
     }
     if (IS_RUN_LIST) startPasteTargets();
+
+    // ---------------- IOE Pairings: unflag from a list (run list) ----------------
+    // Pairings > IOE Pairings has two lists, Unflagged and Flagged as IOE (unflagged_list_<n>,
+    // flagged_list_<n>; each option "EMP PAIRING YYYY-MM-DD", its value NavBlue's id for the trip),
+    // moved between with >> / << (flagOne_button_<n>, _unflagOne_button_<n>). Another department
+    // sends a list of trips to unflag in no fixed layout. "Select from list" beside the Flagged box
+    // takes that list as pasted, scrubs each line to employee / pairing / date, matches it against
+    // both boxes and selects the matches in Flagged; the user then presses << (tested live: NavBlue
+    // honours a selection made in code, and << moves them all). "Unflag one by one" is the fallback
+    // that selects and presses << per trip. Prototyped as test_ioe_unflag.user.js.
+    function startIoeUnflag() {
+        // ---------------- Scrubbing the pasted list ----------------
+        // One pairing per line. Each line is searched for a pairing number (one or two letters, two to four
+        // digits, padded: M652 -> M0652), a date in any common layout, and what's left over for the
+        // employee number (a lone 3-6 digit number). Lines without a pairing (headers, blanks) are
+        // ignored; lines with a pairing that can't be read fully are shown as problems.
+        const MON = { JAN: 1, FEB: 2, MAR: 3, APR: 4, MAY: 5, JUN: 6, JUL: 7, AUG: 8, SEP: 9, OCT: 10, NOV: 11, DEC: 12 };
+        const MON_RE = "(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*\\.?";
+        const pad2 = (n) => String(n).padStart(2, "0");
+
+        // Year for a date written without one: the year that puts it nearest the period on screen
+        function guessYear(m, d, period) {
+            if (!period) return null;
+            const best = [period.year - 1, period.year, period.year + 1]
+                .map(y => ({ y, gap: Math.abs((y * 12 + m) - (period.year * 12 + period.month)) }))
+                .sort((a, b) => a.gap - b.gap)[0];
+            return best.y;
+        }
+        function fullYear(y) {
+            if (y == null || y === "") return null;
+            const n = Number(y);
+            return y.length <= 2 ? 2000 + n : n;
+        }
+        function validDate(y, m, d) {
+            if (!y || m < 1 || m > 12 || d < 1 || d > 31) return null;
+            const dt = new Date(Date.UTC(y, m - 1, d));
+            return dt.getUTCMonth() === m - 1 ? `${y}-${pad2(m)}-${pad2(d)}` : null;
+        }
+
+        // Finds the first date in s. Returns { iso, at, len } or { error } or null.
+        function findDate(s, period) {
+            const tries = [
+                [/\b(\d{4})-(\d{1,2})-(\d{1,2})\b/, m => [m[1], m[2], m[3]]],                          // 2027-01-20
+                [/\b(20\d{2})(\d{2})(\d{2})\b/, m => [m[1], m[2], m[3]]],                               // 20270120
+                [/\b(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2}|\d{4})\b/, m => [m[3], m[1], m[2]]],           // 1/20/2027, 01-20-27 (US order)
+                [new RegExp(`\\b(\\d{1,2})[\\s-]?${MON_RE}(?:[\\s,-]*(\\d{4}|\\d{2})\\b)?`, "i"), m => [m[3], MON[m[2].toUpperCase()], m[1]]], // 20-Jan-27, 20JAN, 20 January 2027
+                [new RegExp(`\\b${MON_RE}\\s*(\\d{1,2})(?:st|nd|rd|th)?\\b(?:,?\\s*(\\d{4}|\\d{2})\\b)?`, "i"), m => [m[3], MON[m[1].toUpperCase()], m[2]]], // Jan 20, 2027
+                [/\b(\d{1,2})\/(\d{1,2})\b/, m => [null, m[1], m[2]]],                                   // 1/20
+            ];
+            for (const [re, pick] of tries) {
+                const m = s.match(re);
+                if (!m) continue;
+                const [yRaw, mRaw, dRaw] = pick(m);
+                const mo = Number(mRaw), d = Number(dRaw);
+                let y = fullYear(yRaw == null ? null : String(yRaw));
+                if (y == null) y = guessYear(mo, d, period);
+                if (y == null) return { error: "date has no year and the period on screen is unknown" };
+                const iso = validDate(y, mo, d);
+                if (!iso) return { error: `"${m[0].trim()}" isn't a date` };
+                return { iso, at: m.index, len: m[0].length };
+            }
+            return null;
+        }
+
+        function scrubList(text, period) {
+            const out = [];
+            String(text || "").replace(/\r/g, "").split("\n").forEach((raw, i) => {
+                const line = raw.trim();
+                if (!line) return;
+                let rest = ` ${line.replace(/[\t,;|]+/g, " ")} `;
+                const blank = (at, len) => { rest = rest.slice(0, at) + " ".repeat(len) + rest.slice(at + len); };
+
+                // Date first, so its digits aren't read as an employee number or a pairing
+                const dt = findDate(rest, period);
+                if (dt && !dt.error) blank(dt.at, dt.len);
+
+                const prs = [...rest.matchAll(/\b([A-Z]{1,2})(\d{2,4})\b/gi)];
+                if (!prs.length) {
+                    out.push({ lineNo: i + 1, raw: line, kind: "ignored" });
+                    return;
+                }
+                const rec = { lineNo: i + 1, raw: line, kind: "record", emp: null, pairing: null, date: null, problem: null };
+                if (prs.length > 1) {
+                    rec.problem = `${prs.length} pairing numbers on one line`;
+                    out.push(rec);
+                    return;
+                }
+                rec.pairing = prs[0][1].toUpperCase() + prs[0][2].padStart(4, "0");
+                blank(prs[0].index, prs[0][0].length);
+
+                if (!dt) rec.problem = "no date";
+                else if (dt.error) rec.problem = dt.error;
+                else rec.date = dt.iso;
+
+                const emps = [...rest.matchAll(/\b(\d{3,6})\b/g)].map(m => String(Number(m[1])));
+                if (emps.length === 1) rec.emp = emps[0];
+                else if (emps.length > 1 && !rec.problem) rec.problem = `more than one number that could be the employee (${emps.join(", ")})`;
+                out.push(rec);
+            });
+            return out;
+        }
+
+        // ---------------- Reading the screen ----------------
+        const visible = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+        const firstVisible = (sel) => [...document.querySelectorAll(sel)].find(visible) || null;
+        const flaggedBox = () => firstVisible('select[id^="flagged_list_"]');
+        const unflaggedBox = () => firstVisible('select[id^="unflagged_list_"]');
+        const unflagButton = () => firstVisible('input[id^="_unflagOne_button_"]');
+
+        function pagePeriod() {
+            const sel = firstVisible('select[id^="pairings_tab_periods_"]');
+            const m = sel && String(sel.value || "").match(/^([A-Za-z]{3})[A-Za-z]*_(\d{4})$/);
+            return m && MON[m[1].toUpperCase()] ? { month: MON[m[1].toUpperCase()], year: Number(m[2]), label: sel.value } : null;
+        }
+
+        // An option reads "EMP PAIRING YYYY-MM-DD"; its value is NavBlue's id for that trip
+        function readBox(box) {
+            if (!box) return [];
+            return [...box.options].map(o => {
+                const m = o.text.trim().match(/^(\d+)\s+([A-Z]{1,2}\d+)\s+(\d{4}-\d{2}-\d{2})$/i);
+                return m ? { value: o.value, emp: String(Number(m[1])), pairing: m[2].toUpperCase(), date: m[3], text: o.text.trim() } : null;
+            }).filter(Boolean);
+        }
+
+        // Pairings compared by letters and number, so M652 / M0652 or CS26 / CS0026 are the same trip
+        const samePairing = (a, b) => {
+            const k = (p) => { const m = String(p).toUpperCase().match(/^([A-Z]+)0*(\d+)$/); return m ? m[1] + m[2] : p; };
+            return k(a) === k(b);
+        };
+        // Each record: found in Flagged (to select), already in Unflagged, not found, or ambiguous
+        function plan(records) {
+            const flagged = readBox(flaggedBox()), unflagged = readBox(unflaggedBox());
+            const seen = new Set();
+            return records.map(r => {
+                if (r.kind !== "record" || r.problem) return { ...r, status: r.kind === "ignored" ? "ignored" : "problem" };
+                const hit = (list) => list.filter(o => samePairing(o.pairing, r.pairing) && o.date === r.date && (!r.emp || o.emp === r.emp));
+                const inF = hit(flagged), inU = hit(unflagged);
+                const key = `${r.emp || "?"}|${r.pairing}|${r.date}`;
+                if (seen.has(key)) return { ...r, status: "duplicate" };
+                seen.add(key);
+                if (inF.length > 1) return { ...r, status: "ambiguous", note: `${inF.length} in Flagged: ${inF.map(o => o.emp).join(", ")}` };
+                if (inF.length === 1) return { ...r, status: "flagged", value: inF[0].value, emp: r.emp || inF[0].emp };
+                if (inU.length) return { ...r, status: "unflagged" };
+                return { ...r, status: "missing" };
+            });
+        }
+
+        // ---------------- Selecting ----------------
+        // NavBlue replaces the global Event on this page, so events come from document.createEvent
+        function fire(el, type) {
+            const mouse = /^(mouse|click)/.test(type);
+            const ev = document.createEvent(mouse ? "MouseEvents" : "HTMLEvents");
+            if (mouse) ev.initMouseEvent(type, true, true, window, 1, 0, 0, 0, 0, false, false, false, false, 0, null);
+            else ev.initEvent(type, true, false);
+            el.dispatchEvent(ev);
+        }
+        function selectValues(values) {
+            const box = flaggedBox();
+            if (!box) return 0;
+            let n = 0, first = null;
+            for (const o of box.options) {
+                o.selected = values.includes(o.value);
+                if (o.selected) { n++; first = first || o; }
+            }
+            fire(box, "change");
+            if (first) {
+                // scroll the box (not the page) to the first one
+                box.scrollTop = Math.max(0, first.offsetTop - box.clientHeight / 3);
+            }
+            console.log("[PBS Analyzer] IOE unflag:", `selected ${n}; box reports ${box.selectedOptions.length} selected`, values);
+            return n;
+        }
+
+        const pause = (ms) => new Promise(r => setTimeout(r, ms));
+        // Fallback if NavBlue ignores a selection made in code: one pairing at a time, select it and
+        // press <<, then check it really moved. Stops at the first one that didn't.
+        async function unflagOneByOne(values) {
+            let moved = 0;
+            for (const v of values) {
+                const box = flaggedBox(), btn = unflagButton();
+                if (!box || !btn) return { moved, stop: "the IOE boxes are no longer on screen" };
+                const opt = [...box.options].find(o => o.value === v);
+                if (!opt) continue; // already gone
+                for (const o of box.options) o.selected = o === opt;
+                fire(opt, "mousedown"); fire(opt, "mouseup"); fire(opt, "click");
+                fire(box, "change");
+                await pause(150);
+                fire(btn, "mousedown"); fire(btn, "mouseup"); fire(btn, "click");
+                let ok = false;
+                for (let t = 0; t < 20 && !ok; t++) {
+                    await pause(150);
+                    ok = [...(unflaggedBox()?.options || [])].some(o => o.value === v);
+                }
+                console.log("[PBS Analyzer] IOE unflag:", `unflag ${v}: ${ok ? "moved" : "did NOT move"}`);
+                if (!ok) return { moved, stop: `${opt.text.trim()} didn't move to Unflagged` };
+                moved++;
+            }
+            return { moved };
+        }
+
+
+        const btn = document.createElement("button");
+        btn.id = "ra-ioe-btn"; btn.type = "button"; btn.textContent = "Select from list ▾"; btn.style.display = "none";
+        const pop = document.createElement("div");
+        pop.id = "ra-ioe-pop"; pop.style.display = "none";
+        document.body.append(btn, pop);
+
+        let pasted = "", msg = "", busy = false, lastSig = null;
+        const esc = (s) => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+        const STATUS = {
+            flagged: "in Flagged → select", unflagged: "already Unflagged", missing: "not found", ambiguous: "more than one match",
+            duplicate: "repeated in list", problem: "couldn't read",
+        };
+
+        function render(keepText) {
+            const period = pagePeriod();
+            const rows = plan(scrubList(pasted, period));
+            const recs = rows.filter(r => r.status !== "ignored");
+            const n = (s) => recs.filter(r => r.status === s).length;
+            const toSelect = recs.filter(r => r.status === "flagged").map(r => r.value);
+            const ignored = rows.length - recs.length;
+            const cleaned = recs.filter(r => r.pairing && r.date).map(r => `${r.emp || "?"} ${r.pairing} ${r.date}`).join("\n");
+
+            const table = recs.length ? `<div class="grid"><table><tr><th>Emp</th><th>Pairing</th><th>Date</th><th>Status</th><th>Your line</th></tr>${recs.map(r => `
+              <tr><td>${esc(r.emp || "—")}</td><td>${esc(r.pairing || "—")}</td><td>${esc(r.date || "—")}</td>
+              <td class="s-${r.status}">${STATUS[r.status]}${r.problem ? `: ${esc(r.problem)}` : ""}${r.note ? `: ${esc(r.note)}` : ""}</td>
+              <td class="raw">${esc(r.raw)}</td></tr>`).join("")}</table></div>` : "";
+
+            const ta = pop.querySelector("textarea");
+            const caret = ta ? [ta.selectionStart, ta.selectionEnd] : null;
+            pop.innerHTML = `
+      <div class="h"><b>Unflag IOE from a list</b><button type="button" data-a="close">✕</button></div>
+      <div class="sub">Paste the list in any layout: one pairing per line with its employee number, pairing number and date. Period on screen: ${esc(period?.label || "unknown")} (used for dates without a year).</div>
+      <textarea placeholder="10001  M0652  1/20/2027"></textarea>
+      ${recs.length ? `<div class="sum"><b>${recs.length}</b> pairings read${ignored ? ` (${ignored} other line${ignored === 1 ? "" : "s"} ignored)` : ""}:
+         <span class="s-flagged">${n("flagged")} in Flagged</span> · ${n("unflagged")} already Unflagged ·
+         <span class="s-missing">${n("missing")} not found</span>${n("problem") + n("ambiguous") ? ` · <span class="s-problem">${n("problem") + n("ambiguous")} to check</span>` : ""}${n("duplicate") ? ` · ${n("duplicate")} repeated` : ""}</div>` : ""}
+      ${table}
+      <div class="foot">
+        <button type="button" class="go" data-a="select" ${toSelect.length && !busy ? "" : "disabled"}>Select ${toSelect.length || ""} in Flagged</button>
+        <button type="button" data-a="one" ${toSelect.length && !busy ? "" : "disabled"} title="If << moves nothing after Select: select and unflag them one at a time">Unflag one by one</button>
+        <button type="button" data-a="copy" ${cleaned ? "" : "disabled"} title="Copy the scrubbed list (EMP PAIRING YYYY-MM-DD)">Copy cleaned list</button>
+      </div>
+      ${n("missing") ? `<div class="sub" style="margin-top:6px">Not found: a typo in the list, or hidden by the Category / LCA filter above the boxes.</div>` : ""}
+      ${msg ? `<div class="msg">${esc(msg)}</div>` : ""}`;
+            const t = pop.querySelector("textarea");
+            t.value = pasted;
+            if (keepText && caret) { t.focus(); t.setSelectionRange(caret[0], caret[1]); }
+            t.oninput = () => { pasted = t.value; msg = ""; render(true); };
+            pop.querySelector('[data-a="close"]').onclick = () => { pop.style.display = "none"; };
+            pop.querySelector('[data-a="select"]').onclick = () => {
+                const k = selectValues(toSelect);
+                msg = `Selected ${k} in Flagged as IOE. Check them, then press << to move them to Unflagged.`;
+                render();
+            };
+            pop.querySelector('[data-a="one"]').onclick = async () => {
+                if (!confirm(`Unflag ${toSelect.length} pairing${toSelect.length === 1 ? "" : "s"} one at a time (select each and press <<)?`)) return;
+                busy = true; msg = "Unflagging…"; render();
+                const r = await unflagOneByOne(toSelect);
+                busy = false;
+                msg = `Moved ${r.moved} to Unflagged.${r.stop ? `\nStopped: ${r.stop}.` : ""}`;
+                render();
+            };
+            pop.querySelector('[data-a="copy"]').onclick = async () => {
+                try { await navigator.clipboard.writeText(cleaned); msg = "Cleaned list copied."; }
+                catch (e) { msg = `Couldn't copy: ${e.message}`; }
+                render();
+            };
+            lastSig = boxSig();
+        }
+
+        const boxSig = () => `${flaggedBox()?.options.length}|${unflaggedBox()?.options.length}|${pagePeriod()?.label}`;
+
+        btn.onclick = () => {
+            const open = pop.style.display === "none";
+            pop.style.display = open ? "" : "none";
+            if (open) { render(); place(); pop.querySelector("textarea").focus(); }
+        };
+
+        // Button just right of the Flagged box, level with its top; pop-up under it
+        function place() {
+            const box = flaggedBox();
+            const show = visible(box) && !document.hidden;
+            btn.style.display = show ? "" : "none";
+            if (!show) { pop.style.display = "none"; return; }
+            const r = box.getBoundingClientRect();
+            const left = Math.min(r.right + 12, window.innerWidth - btn.offsetWidth - 8);
+            btn.style.left = `${left}px`; btn.style.top = `${Math.max(4, r.top)}px`;
+            if (pop.style.display !== "none") {
+                pop.style.left = `${Math.max(4, Math.min(left, window.innerWidth - pop.offsetWidth - 4))}px`;
+                // Under the button, but moved up (over the button if need be) so it has at least 420px;
+                // its height is capped at the room below, and the table inside shrinks to fit
+                const want = Math.max(4, r.top + btn.offsetHeight + 6);
+                const top = Math.max(4, Math.min(want, window.innerHeight - 420 - 8));
+                pop.style.top = `${top}px`;
+                pop.style.maxHeight = `${window.innerHeight - top - 8}px`;
+                // NavBlue moved pairings (<< pressed, filter changed): refresh the statuses
+                if (!busy && boxSig() !== lastSig && !pop.contains(document.activeElement)) render();
+            }
+        }
+        setInterval(place, 500);
+    }
+    if (IS_RUN_LIST) startIoeUnflag();
 
     // ---------------- Launch screen: reserve Diff beside Min ----------------
     // The run setup screen's Min / Max table (reserve_parameters_table_<n>) has room to the right
